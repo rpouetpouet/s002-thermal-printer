@@ -99,3 +99,23 @@ def batterie(trame: str) -> int | None:
     except ValueError:
         return None
     return valeur if 0 < valeur <= 100 else None
+
+
+def uptime_secondes(valeur: object) -> int | None:
+    """Uptime du nœud en secondes, ou None s'il est absent/illisible.
+
+    Le firmware publie `uptime=123s` : le suffixe `s` empêche `parser_status` d'en faire
+    un entier, la valeur arrive donc en chaîne. On tolère aussi un entier nu.
+    """
+    if valeur is None:
+        return None
+    if isinstance(valeur, bool):  # bool est un int en Python : on l'écarte explicitement
+        return None
+    if isinstance(valeur, int):
+        return valeur
+    texte = str(valeur).strip().lower().removesuffix("s").strip()
+    try:
+        return int(texte)
+    except ValueError:
+        return None
+

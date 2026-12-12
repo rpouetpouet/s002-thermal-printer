@@ -23,11 +23,14 @@ import asyncio
 import logging
 import time
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 
 from . import yk
 from .ble import S002Transport, S002Error
+from .garde_fou import verdict_brownout, verdict_preflight
+from .trame import batterie, refus_impression, uptime_secondes
 from .const import (
     DEFAULT_CHUNK_SIZE,
     normaliser_hote_node,
@@ -67,6 +70,19 @@ class PrintResult:
     dry_run: bool = False
     timings: dict = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    # ── Garde-fou batterie / brownout (transport « node » seulement) ──
+    # Renseignés par la lecture du STATUT du nœud avant et après le travail. Ils ne
+    # prouvent pas l'impression (seul le papier le fait) mais distinguent un succès
+    # d'un travail interrompu par un redémarrage du nœud.
+    battery_pct: int | None = None
+    refused: bool | None = None
+    node_uptime_before: int | None = None
+    node_uptime_after: int | None = None
+    node_reset: str | None = None
+    interrupted: bool = False
+    reason: str | None = None
+    #: Avertissement non bloquant (ex. dernier démarrage du nœud par brownout).
+    warning: str | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -143,8 +159,14 @@ class S002Printer:
             self.hass, self.address, self.name, self.chunk_size, self.write_response
         )
 
-    async def print_raster(self, raster: bytes, dry_run: bool = False) -> PrintResult:
-        """Imprime un raster 1 bit (1 = noir, bit de poids fort = premier point)."""
+    async def print_raster(
+        self, raster: bytes, dry_run: bool = False, force: bool = False
+    ) -> PrintResult:
+        """Imprime un raster 1 bit (1 = noir, bit de poids fort = premier point).
+
+        `force=True` court-circuite le garde-fou batterie (travail long sur batterie
+        faible) : l'appelant assume le risque de brownout.
+        """
         if not raster:
             raise S002Error("raster vide")
         if len(raster) % yk.BYTES_PER_LINE:
@@ -166,6 +188,29 @@ class S002Printer:
                 resultat.height_mm,
             )
             return resultat
+
+        # ── Pré-vol (transport nœud) : batterie et uptime AVANT le travail ──────
+        # Deux connexions distinctes (avant / après) parce que le nœud ne sert qu'un
+        # client à la fois : on ne peut pas lire le STATUT pendant l'impression.
+        if self.transport == TRANSPORT_NODE and self.node_host:
+            avant = await self._statut_noeud_silencieux()
+            resultat.battery_pct = avant.get("batterie")
+            resultat.refused = avant.get("refus")
+            resultat.node_uptime_before = avant.get("uptime")
+            resultat.node_reset = avant.get("reset")
+            if resultat.node_reset and "BROWNOUT" in str(resultat.node_reset).upper():
+                resultat.warning = (
+                    "le nœud a redémarré par brownout lors de son dernier démarrage : "
+                    "l'imprimante n'est probablement pas alimentée par le secteur, "
+                    "un travail long peut interrompre l'impression."
+                )
+                _LOGGER.warning("S002 %s : %s", self.address, resultat.warning)
+            autorise, raison = verdict_preflight(resultat.battery_pct, len(raster), force)
+            if not autorise:
+                resultat.reason = raison
+                resultat.interrupted = True
+                _LOGGER.warning("S002 %s : %s", self.address, raison)
+                raise S002Error(raison)
 
         async with _verrou(self.address):
             debut = time.monotonic()
@@ -252,7 +297,51 @@ class S002Printer:
                 resultat.timings.get("avg_frame_ms", 0),
                 f"{resultat.timings.get('channel_handle') or 0:04x}",
             )
-            return resultat
+
+        # ── Post-vol (transport nœud), HORS du verrou ────────────────────────────
+        # `_statut_noeud_silencieux` reprend le même verrou : l'appeler dedans le
+        # faisait s'auto-bloquer (premier essai réel : blocage de 180 s).
+        # Trois mesures espacées, car un brownout survient parfois APRÈS la dernière
+        # trame (avance papier, relâchement de la liaison) : une seule lecture le
+        # manquait.
+        if self.transport == TRANSPORT_NODE and self.node_host:
+            mesures: list[dict[str, Any]] = []
+            for pause in (0.2, 1.2, 2.0):
+                await asyncio.sleep(pause)
+                etat = await self._statut_noeud_silencieux()
+                if etat:
+                    mesures.append(etat)
+            if mesures:
+                dernier = mesures[-1]
+                if dernier.get("batterie") is not None:
+                    resultat.battery_pct = dernier.get("batterie")
+                resultat.node_reset = dernier.get("reset") or resultat.node_reset
+                uptimes = [m["uptime"] for m in mesures if m.get("uptime") is not None]
+                if uptimes:
+                    resultat.node_uptime_after = uptimes[-1]
+                # Refus : retenu seulement si TOUTES les mesures sont d'accord — juste
+                # après un redémarrage, la trame d'état peut être transitoire.
+                refus_vus = {m.get("refus") for m in mesures}
+                if len(refus_vus) == 1:
+                    resultat.refused = refus_vus.pop()
+                # Redémarrage : uptime plus bas qu'avant, ou qui recule entre deux
+                # mesures consécutives (le nœud a rebooté dans la fenêtre).
+                recul = any(b < a for a, b in zip(uptimes, uptimes[1:]))
+                plus_bas = min(uptimes) if uptimes else None
+                coupe, raison = verdict_brownout(resultat.node_uptime_before, plus_bas)
+                if recul and not coupe:
+                    coupe = True
+                    raison = (
+                        "le nœud a redémarré pendant la fenêtre de contrôle "
+                        f"(uptimes relevés : {uptimes}) : travail probablement interrompu."
+                    )
+                resultat.interrupted = coupe
+                if coupe and raison:
+                    resultat.reason = raison
+                    resultat.errors.append(raison)
+                    _LOGGER.error("S002 %s : %s", self.address, raison)
+
+        return resultat
 
     async def print_text(
         self,
@@ -260,6 +349,7 @@ class S002Printer:
         scale: int = 3,
         margin_dots: int = 16,
         dry_run: bool = False,
+        force: bool = False,
     ) -> PrintResult:
         """Imprime des lignes de texte (police bitmap de Pillow : aucune fonte à embarquer).
 
@@ -272,11 +362,12 @@ class S002Printer:
         return await self.print_raster(
             yk.text_raster(lines, scale=scale, padding_dots=max(0, int(margin_dots))),
             dry_run=dry_run,
+            force=force,
         )
 
-    async def print_test_pattern(self, dry_run: bool = False) -> PrintResult:
+    async def print_test_pattern(self, dry_run: bool = False, force: bool = False) -> PrintResult:
         """Impression du motif de validation (repères de début/fin + 6 bandes distinctes)."""
-        return await self.print_raster(yk.test_pattern_raster(), dry_run=dry_run)
+        return await self.print_raster(yk.test_pattern_raster(), dry_run=dry_run, force=force)
 
     async def feed(self, mm: float) -> PrintResult:
         """Avance papier seule (unité ≈ 0,1 mm)."""
@@ -315,6 +406,21 @@ class S002Printer:
             )
             return {**contexte, "ok": False, "erreur": f"{type(err).__name__}: {err}"}
         try:
+            if nom == TRANSPORT_NODE:
+                # Le nœud sait déjà tout (batterie, uptime, refus) : une commande STATUS
+                # suffit, au lieu d'attendre une trame poussée qui, en mode nœud, n'arrive
+                # pas (d'où un `battery_pct: null` constaté le 11/12/2026).
+                statut = await transport.statut()
+                brut = str(statut.get("brut", ""))
+                return {
+                    **transport.stats.as_dict(),
+                    **contexte,
+                    "ok": True,
+                    "battery_pct": batterie(brut),
+                    "refused": refus_impression(brut),
+                    "uptime_s": uptime_secondes(statut.get("uptime")),
+                    "node_statut": statut,
+                }
             # on ne consomme aucun papier : simple lecture de l'état annoncé
             await asyncio.sleep(6)   # l'imprimante pousse une trame d'état toutes les 5 s
             return {**transport.stats.as_dict(), **contexte, "ok": True}
@@ -364,6 +470,41 @@ class S002Printer:
         """État du nœud : batterie, mode, liaison, compteurs (voir node.S002NodeTransport.statut)."""
         async with self._noeud() as noeud:
             return await noeud.statut()
+
+    async def _statut_noeud_silencieux(self) -> dict[str, Any]:
+        """Lit batterie / refus / uptime du nœud SANS jamais lever.
+
+        Utilisé avant et après chaque travail : une lecture d'état qui échoue ne doit pas
+        empêcher d'imprimer ni masquer le résultat. Trois essais, car le nœud peut être
+        brièvement occupé juste après le travail (rendu Bluetooth, avance papier).
+        """
+        etat: dict[str, Any] = {}
+        for essai in range(3):
+            try:
+                etat = await self.etat_noeud()
+                break
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "S002 %s : état du nœud indisponible (essai %d/3) — %s",
+                    self.address, essai + 1, err,
+                )
+                await asyncio.sleep(0.4)
+        if not etat:
+            return {}
+        brut = str(etat.get("brut", ""))
+        # Le firmware publie AUSSI `batterie=` en clair : plus stable que la trame `brut`
+        # (dont la disposition change après un redémarrage de l'imprimante). En revanche
+        # `refus=` est un COMPTEUR depuis le boot, pas un état : seul le bit 0x08 de la
+        # trame dit « l'imprimante refuse MAINTENANT ».
+        b = etat.get("batterie")
+        batterie_pct = b if isinstance(b, int) and 0 < b <= 100 else batterie(brut)
+        return {
+            "batterie": batterie_pct,
+            "refus": refus_impression(brut),
+            "uptime": uptime_secondes(etat.get("uptime")),
+            "reset": str(etat.get("reset") or "") or None,
+            "statut": etat,
+        }
 
     async def liberer_bluetooth(self) -> str:
         """Rend l'imprimante tout de suite — c'est ce que fait le bouton « Libérer le Bluetooth »."""

@@ -65,6 +65,8 @@ SERVICE_BASE_SCHEMA = vol.Schema(
     {
         vol.Optional(CONF_ADDRESS): cv.string,
         vol.Optional("dry_run", default=False): cv.boolean,
+        # Outrepasse le garde-fou batterie (travail long sur batterie faible).
+        vol.Optional("force", default=False): cv.boolean,
     }
 )
 
@@ -208,7 +210,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _print_test(call: ServiceCall) -> dict:
         resultat = await _resoudre(hass, call).print_test_pattern(
-            dry_run=call.data.get("dry_run", False)
+            dry_run=call.data.get("dry_run", False),
+            force=call.data.get("force", False),
         )
         return resultat.as_dict()
 
@@ -226,6 +229,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             scale=call.data.get("scale", 2),
             margin_dots=call.data.get("margin_dots", 16),
             dry_run=call.data.get("dry_run", False),
+            force=call.data.get("force", False),
         )
         return resultat.as_dict()
 
@@ -236,7 +240,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def _print_raw(call: ServiceCall) -> dict:
         raster = _decoder_base64(call.data["data"])
         resultat = await _resoudre(hass, call).print_raster(
-            raster, dry_run=call.data.get("dry_run", False)
+            raster,
+            dry_run=call.data.get("dry_run", False),
+            force=call.data.get("force", False),
         )
         return resultat.as_dict()
 
@@ -259,7 +265,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
         except Exception as err:  # noqa: BLE001
             raise HomeAssistantError(f"Image illisible : {err}") from err
         resultat = await _resoudre(hass, call).print_raster(
-            raster, dry_run=call.data.get("dry_run", False)
+            raster,
+            dry_run=call.data.get("dry_run", False),
+            force=call.data.get("force", False),
         )
         return resultat.as_dict()
 
